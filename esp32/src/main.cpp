@@ -13,7 +13,7 @@ const char* WIFI_PASS = "1234567890a";
 const String TARGET_BSSID_STR = "8C:DC:02:EB:37:C8";
 const uint8_t TARGET_BSSID[] = {0x8C, 0xDC, 0x02, 0xEB, 0x37, 0xC8};
 
-const char* SERVER_URL = "https://esp32-weather-cpo1.onrender.com/api/weather";
+const char* SERVER_URL = "https://esp32-c3-supermini-weather-stration.onrender.com/api/weather";
 
 // Chu kỳ gửi dữ liệu (60000ms = 1 phút)
 const unsigned long SEND_INTERVAL_MS = 60000;

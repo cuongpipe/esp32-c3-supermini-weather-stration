@@ -1,21 +1,41 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, Response
-from pydantic import BaseModel
-from contextlib import asynccontextmanager
-from dotenv import load_dotenv
-import os
-import requests
-from datetime import datetime
-import math
+from __future__ import annotations
 
-# Đọc biến môi trường từ file .env (khi chạy local)
+import logging
+import math
+import os
+import sqlite3
+import threading
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+import requests
+from dotenv import load_dotenv
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, Response
+from pydantic import BaseModel, Field
+
 load_dotenv()
 
-# --- CẤU HÌNH TELEGRAM BOT ---
+# ---------------------------------------------------------------------
+# CONFIGURATION
+# ---------------------------------------------------------------------
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+DATABASE_PATH = os.getenv("DATABASE_PATH", "weather_history.sqlite3")
 
-# Biến toàn cục phục vụ hiển thị Dashboard và lưu trữ lịch sử áp suất cho Zambretti
+# ESP32 compatibility: same POST fields, same endpoints and original keys.
+SAMPLE_INTERVAL_SECONDS = 600
+HISTORY_RETENTION_DAYS = 14
+MIN_TREND_POINTS = 3
+TELEGRAM_MIN_INTERVAL_SECONDS = 60 * 60
+TELEGRAM_PRESSURE_ALERT_HPA = 2.0
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logger = logging.getLogger("weather-server")
+db_lock = threading.Lock()
+state_lock = threading.Lock()
+
 latest_data = {
     "temp_aht": 0.0,
     "humidity_aht": 0.0,
@@ -24,235 +44,509 @@ latest_data = {
     "altitude": 0.0,
     "sea_level_pressure": 0.0,
     "forecast": "Đang thu thập dữ liệu chu kỳ đầu...",
-    "updated_at": "Chưa có dữ liệu"
+    "updated_at": "Chưa có dữ liệu",
+    "pressure_trend_1h": None,
+    "pressure_trend_3h": None,
+    "pressure_trend_6h": None,
+    "humidity_trend_1h": None,
+    "forecast_confidence": 0,
+    "forecast_basis": "Chưa đủ dữ liệu",
+    "data_quality": "Chưa có dữ liệu",
 }
 
-# Mảng lưu lịch sử áp suất mực nước biển phục vụ Zambretti (Tối đa 18 mẫu ~ 3 tiếng)
-PRESSURE_HISTORY = []
-MAX_SAMPLES = 18
-# Chu kỳ lấy mẫu: 10 phút (600 giây).
-SAMPLE_INTERVAL_SECONDS = 600
-last_sample_time = None
+last_telegram_time: Optional[datetime] = None
+last_telegram_forecast: Optional[str] = None
+last_telegram_pressure: Optional[float] = None
 
-def send_telegram_notification(message: str):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("[BOT] Chưa cấu hình TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID")
-        return
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "Markdown"
-    }
-    try:
-        requests.post(url, json=payload, timeout=5)
-    except Exception as e:
-        print(f"[BOT] Lỗi kết nối API Telegram: {str(e)}")
+class WeatherData(BaseModel):
+    temp_aht: float = Field(ge=-50, le=80)
+    humidity_aht: float = Field(ge=0, le=100)
+    temp_bmp: float = Field(ge=-50, le=85)
+    pressure_bmp: float = Field(gt=300, lt=1200)
+    altitude: float = Field(default=0.0, ge=-500, le=9000)
 
-# Hàm quy đổi áp suất thực tế về áp suất mực nước biển (QFF)
-def get_sea_level_pressure(actual_press, temp, altitude):
-    if altitude == 0:
+
+# ---------------------------------------------------------------------
+# DATABASE: persistent timestamped history; safe to reuse across restarts.
+# ---------------------------------------------------------------------
+def db_connect():
+    conn = sqlite3.connect(DATABASE_PATH, timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=10000")
+    return conn
+
+
+def init_database():
+    with db_lock, db_connect() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS weather_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                pressure_slp REAL NOT NULL,
+                humidity REAL NOT NULL,
+                temperature REAL NOT NULL
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_weather_timestamp "
+            "ON weather_samples(timestamp)"
+        )
+        conn.execute(
+            "DELETE FROM weather_samples WHERE timestamp < ?",
+            ((datetime.now(timezone.utc) - timedelta(days=HISTORY_RETENTION_DAYS)).isoformat(),),
+        )
+
+
+def load_recent_history(hours: int = 7):
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with db_lock, db_connect() as conn:
+        rows = conn.execute(
+            """SELECT timestamp, pressure_slp, humidity, temperature
+               FROM weather_samples WHERE timestamp >= ?
+               ORDER BY timestamp ASC""",
+            (cutoff,),
+        ).fetchall()
+    result = []
+    for timestamp, pressure, humidity, temperature in rows:
+        try:
+            result.append({
+                "time": datetime.fromisoformat(timestamp),
+                "pressure": float(pressure),
+                "humidity": float(humidity),
+                "temperature": float(temperature),
+            })
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def save_sample(sample_time: datetime, pressure: float, humidity: float, temperature: float):
+    with db_lock, db_connect() as conn:
+        latest = conn.execute(
+            "SELECT timestamp FROM weather_samples ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if latest:
+            try:
+                last = datetime.fromisoformat(latest[0])
+                if (sample_time - last).total_seconds() < SAMPLE_INTERVAL_SECONDS:
+                    return False
+            except ValueError:
+                pass
+        conn.execute(
+            """INSERT INTO weather_samples(timestamp, pressure_slp, humidity, temperature)
+               VALUES (?, ?, ?, ?)""",
+            (sample_time.isoformat(), pressure, humidity, temperature),
+        )
+        cutoff = (sample_time - timedelta(days=HISTORY_RETENTION_DAYS)).isoformat()
+        conn.execute("DELETE FROM weather_samples WHERE timestamp < ?", (cutoff,))
+    return True
+
+
+# ---------------------------------------------------------------------
+# PRESSURE REDUCTION AND SENSOR QUALITY
+# ---------------------------------------------------------------------
+def get_sea_level_pressure(actual_press: float, temp_c: float, altitude_m: float) -> float:
+    """Approximate station pressure reduction to sea level (hPa).
+
+    Uses the measured near-surface temperature as an approximation. For
+    operational meteorology, use a surveyed station elevation and a
+    representative mean virtual temperature of the air column.
+    """
+    if altitude_m == 0:
         return actual_press
-    return actual_press * math.pow(1 - ((0.0065 * altitude) / (temp + (0.0065 * altitude) + 273.15)), -5.257)
+    denominator = temp_c + (0.0065 * altitude_m) + 273.15
+    if denominator <= 0:
+        raise ValueError("Nhiệt độ/độ cao không hợp lệ khi tính QFF")
+    base = 1 - ((0.0065 * altitude_m) / denominator)
+    if base <= 0:
+        raise ValueError("Cơ số tính QFF không hợp lệ")
+    return actual_press * math.pow(base, -5.257)
 
-# Thuật toán dự báo thời tiết Zambretti xịn
-def calculate_zambretti(current_slp, trend):
-    if trend < -0.05:
-        z = int(127 - (0.12 * current_slp))
-        z = max(1, min(z, 9))
-        forecast_map = {
-            1: "Thời tiết rất đẹp, ổn định", 2: "Trời đẹp, ít mây",
-            3: "Thời tiết thay đổi, có thể hướng tốt", 4: "Trời trong, sắp có mưa xuyên mây",
-            5: "Thời tiết âm u, dễ có mưa giông", 6: "Thời tiết xấu, sắp có mưa to",
-            7: "Thời tiết rất bất ổn, mưa lâm thâm", 8: "Mưa giông kéo dài",
-            9: "Giông bão lũ quét, rất xấu"
-        }
-        return forecast_map.get(z, "Áp thấp hung dữ")
-    elif trend > 0.05:
-        z = int(185 - (0.18 * current_slp))
-        z = max(1, min(z, 10))
-        forecast_map = {
-            1: "Thời tiết sắp cực đẹp, quang đãng", 2: "Trời tốt, khô ráo",
-            3: "Sắp hết mưa, trời hửng nắng", 4: "Thời tiết ổn định, cải thiện",
-            5: "Trời đẹp nhưng dễ có gió to", 6: "Thời tiết khá ổn, mây rải rác",
-            7: "Trời âm u nhưng sẽ quang dần", 8: "Thời tiết bất ổn, đang khá lên",
-            9: "Trời âm u, có mưa lâm thâm rồi thôi", 10: "Giông bão sắp qua, trời đang tốt lên"
-        }
-        return forecast_map.get(z, "Thời tiết cải thiện")
+
+def assess_data_quality(data: WeatherData, slp: float) -> tuple[str, list[str]]:
+    warnings = []
+    if not 850 <= slp <= 1100:
+        warnings.append("Áp suất quy mực biển ngoài khoảng kiểm tra thông thường")
+    if data.humidity_aht >= 99:
+        warnings.append("Độ ẩm gần bão hòa")
+    if abs(data.temp_aht - data.temp_bmp) > 8:
+        warnings.append("Hai cảm biến nhiệt độ lệch lớn")
+    if data.altitude == 0:
+        warnings.append("Độ cao bằng 0: QFF chưa được hiệu chỉnh theo độ cao")
+    return ("Cần kiểm tra: " + "; ".join(warnings), warnings) if warnings else ("Dữ liệu hợp lý", [])
+
+
+# ---------------------------------------------------------------------
+# TREND ENGINE: robust least-squares slope over time windows.
+# ---------------------------------------------------------------------
+def linear_pressure_change(samples: list[dict], hours: float) -> Optional[float]:
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    points = []
+    for sample in samples:
+        t = sample["time"]
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        if t >= cutoff:
+            points.append((t.timestamp(), sample["pressure"]))
+    if len(points) < MIN_TREND_POINTS:
+        return None
+
+    # Avoid extrapolating a short startup history across a much longer window.
+    # Require coverage of at least half the requested window.
+    observed_hours = (points[-1][0] - points[0][0]) / 3600.0
+    if observed_hours < hours * 0.5:
+        return None
+
+    # Least-squares slope in hPa/hour, centered for numerical stability.
+    x0 = points[0][0]
+    xs = [(p[0] - x0) / 3600.0 for p in points]
+    ys = [p[1] for p in points]
+    x_mean = sum(xs) / len(xs)
+    y_mean = sum(ys) / len(ys)
+    denominator = sum((x - x_mean) ** 2 for x in xs)
+    if denominator <= 1e-9:
+        return None
+    slope = sum((x - x_mean) * (y - y_mean) for x, y in zip(xs, ys)) / denominator
+    return round(slope * hours, 2)  # estimated net change across the named window
+
+
+def humidity_change(samples: list[dict], hours: float = 1.0) -> Optional[float]:
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    values = []
+    for sample in samples:
+        t = sample["time"]
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        if t >= cutoff:
+            values.append(sample["humidity"])
+    if len(values) < MIN_TREND_POINTS:
+        return None
+    return round(values[-1] - values[0], 1)
+
+
+def pressure_direction(trend_3h: Optional[float]) -> str:
+    if trend_3h is None:
+        return "chưa đủ dữ liệu"
+    if trend_3h <= -1.5:
+        return "giảm nhanh"
+    if trend_3h <= -0.5:
+        return "đang giảm"
+    if trend_3h >= 1.5:
+        return "tăng nhanh"
+    if trend_3h >= 0.5:
+        return "đang tăng"
+    return "ít thay đổi"
+
+
+# ---------------------------------------------------------------------
+# FORECAST ENGINE
+# ---------------------------------------------------------------------
+def calculate_forecast(
+    slp: float,
+    trend_1h: Optional[float],
+    trend_3h: Optional[float],
+    trend_6h: Optional[float],
+    humidity: float,
+    humidity_trend_1h: Optional[float],
+    quality_warnings: list[str],
+) -> tuple[str, int, str]:
+    """Conservative local trend forecast, not a severe-weather warning.
+
+    Zambretti-inspired pressure interpretation is combined with humidity
+    and multi-window pressure tendencies. It deliberately avoids claiming
+    storm/flood prediction from a barometer alone.
+    """
+    if trend_3h is None:
+        return (
+            "Đang thu thập lịch sử áp suất; chưa đủ dữ liệu để dự báo xu hướng",
+            10,
+            "Cần tối thiểu 3 mẫu trong cửa sổ 3 giờ",
+        )
+
+    score = 0.0
+    basis = []
+
+    # Pressure tendency: falling pressure generally signals deterioration;
+    # rising pressure often signals improvement, but is not deterministic.
+    score += max(-3.0, min(3.0, -trend_3h * 0.9))
+    basis.append(f"áp suất 3 giờ {trend_3h:+.2f} hPa")
+
+    if trend_1h is not None:
+        score += max(-1.0, min(1.0, -trend_1h * 0.35))
+        basis.append(f"1 giờ {trend_1h:+.2f} hPa")
+
+    if trend_6h is not None:
+        score += max(-1.0, min(1.0, -trend_6h * 0.2))
+        basis.append(f"6 giờ {trend_6h:+.2f} hPa")
+
+    if humidity >= 85:
+        score += 0.8
+        basis.append("độ ẩm cao")
+    elif humidity <= 45:
+        score -= 0.3
+        basis.append("độ ẩm tương đối thấp")
+
+    if humidity_trend_1h is not None and humidity_trend_1h >= 8:
+        score += 0.4
+        basis.append("độ ẩm đang tăng")
+
+    # Absolute pressure is only a contextual indicator, not a local rain trigger.
+    if slp < 1000:
+        score += 0.3
+        basis.append("áp suất mực biển thấp")
+    elif slp > 1020:
+        score -= 0.3
+        basis.append("áp suất mực biển cao")
+
+    if score >= 2.2:
+        forecast = "Xu hướng thời tiết có khả năng xấu đi; theo dõi mưa và gió"
+    elif score >= 0.8:
+        forecast = "Có dấu hiệu thời tiết kém ổn định hơn"
+    elif score <= -2.2:
+        forecast = "Xu hướng thời tiết có khả năng cải thiện"
+    elif score <= -0.8:
+        forecast = "Có dấu hiệu thời tiết ổn định hơn"
     else:
-        z = int(144 - (0.14 * current_slp))
-        z = max(1, min(z, 10))
-        forecast_map = {
-            1: "Thời tiết rất đẹp, không đổi", 2: "Trời đẹp, ổn định",
-            3: "Thời tiết ổn định, mây nhẹ", 4: "Mây thay đổi, trời âm u",
-            5: "Trời mưa lâm thâm rải rác", 6: "Dễ có mưa, thời tiết ảm đạm",
-            7: "Trời xấu, mưa đều", 8: "Mưa nhiều nơi",
-            9: "Mưa kèm giông gió nhẹ", 10: "Thời tiết xấu, lạnh lẽo"
-        }
-        return forecast_map.get(z, "Ít biến động")
+        forecast = "Chưa thấy biến động áp suất đáng kể; xu hướng tương đối ổn định"
 
+    # Confidence is a heuristic data-support score, not a probability.
+    confidence = 35
+    if trend_1h is not None:
+        confidence += 10
+    if trend_6h is not None:
+        confidence += 15
+    if abs((trend_1h or 0) - (trend_3h / 3.0)) < 0.8:
+        confidence += 10
+    if not quality_warnings:
+        confidence += 10
+    if len(basis) >= 4:
+        confidence += 5
+    confidence = max(10, min(85, confidence))
+    if quality_warnings:
+        confidence = min(confidence, 45)
+
+    return forecast, confidence, "; ".join(basis)
+
+
+# ---------------------------------------------------------------------
+# TELEGRAM: send only meaningful changes or periodic summaries.
+# ---------------------------------------------------------------------
+def send_telegram_notification(message: str) -> bool:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        logger.info("[BOT] Telegram chưa được cấu hình")
+        return False
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        response = requests.post(
+            url,
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": message},
+            timeout=5,
+        )
+        response.raise_for_status()
+        return True
+    except requests.RequestException:
+        logger.exception("[BOT] Không gửi được thông báo Telegram")
+        return False
+
+
+def maybe_notify(forecast: str, slp: float, message: str):
+    global last_telegram_time, last_telegram_forecast, last_telegram_pressure
+    now = datetime.now(timezone.utc)
+    with state_lock:
+        changed_forecast = forecast != last_telegram_forecast
+        pressure_alert = (
+            last_telegram_pressure is not None
+            and abs(slp - last_telegram_pressure) >= TELEGRAM_PRESSURE_ALERT_HPA
+        )
+        due = (
+            last_telegram_time is None
+            or (now - last_telegram_time).total_seconds() >= TELEGRAM_MIN_INTERVAL_SECONDS
+        )
+        if not (changed_forecast or pressure_alert or due):
+            return
+        if send_telegram_notification(message):
+            last_telegram_time = now
+            last_telegram_forecast = forecast
+            last_telegram_pressure = slp
+
+
+# ---------------------------------------------------------------------
+# FASTAPI LIFECYCLE AND ENDPOINTS
+# ---------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    startup_time = datetime.now().strftime("%H:%M:%S - %d/%m/%Y")
-
-    startup_message = (
-        "🚀 *[SERVER IOT] THÔNG BÁO ONLINE* 🚀\n\n"
-        "🟢 Máy chủ FastAPI đã khởi động thành công trên Cloud!\n"
-        f"📅 *Thời gian:* `{startup_time}`\n"
-        "📡 *Trạng thái:* Đang tích hợp thuật toán Zambretti VIP..."
+    init_database()
+    startup_time = datetime.now().astimezone().strftime("%H:%M:%S - %d/%m/%Y")
+    send_telegram_notification(
+        "🚀 [SERVER IOT] Máy chủ FastAPI đã khởi động.\n"
+        f"Thời gian: {startup_time}\n"
+        "Lịch sử cảm biến được lưu bền vững bằng SQLite."
     )
-    send_telegram_notification(startup_message)
     yield
+
 
 app = FastAPI(lifespan=lifespan)
 
-class WeatherData(BaseModel):
-    temp_aht: float
-    humidity_aht: float
-    temp_bmp: float
-    pressure_bmp: float
-    altitude: float = 0.0  # Giá trị mặc định để tránh lỗi 422 nếu ESP32 không gửi trường này
 
-# =================================================================
-# 1. TRANG CHỦ (/) -> TRẢ VỀ TRANG TRẮNG HOÀN TOÀN CODE 200
-# =================================================================
 @app.get("/")
 @app.head("/")
-def read_root(request: Request):
+def read_root():
     return Response(content="", media_type="text/plain", status_code=200)
 
-# =================================================================
-# 2. ROUTER XUẤT API DẠNG JSON THÔ (/api)
-# =================================================================
+
 @app.get("/api")
 def get_json_api():
     return {
         "status": "online",
         "device": "ESP32-C3 Super Mini Client",
         "data": latest_data,
-        "history_samples_count": len(PRESSURE_HISTORY)
+        "history_samples_count": len(load_recent_history(hours=HISTORY_RETENTION_DAYS * 24)),
     }
 
-# =================================================================
-# 3. ĐƯỜNG DẪN /api/weather -> NHẬN GÓI POST TỪ ESP32-C3
-# =================================================================
+
+@app.get("/api/history")
+def get_history(hours: int = 24):
+    hours = max(1, min(hours, HISTORY_RETENTION_DAYS * 24))
+    samples = load_recent_history(hours=hours)
+    return {
+        "hours": hours,
+        "count": len(samples),
+        "samples": [
+            {
+                "timestamp": s["time"].isoformat(),
+                "sea_level_pressure": s["pressure"],
+                "humidity": s["humidity"],
+                "temperature": s["temperature"],
+            }
+            for s in samples
+        ],
+    }
+
+
 @app.post("/api/weather")
 def receive_weather_data(data: WeatherData):
-    global latest_data, PRESSURE_HISTORY, last_sample_time
+    global latest_data
 
-    current_time = datetime.now()
-    time_str = current_time.strftime("%H:%M:%S - %d/%m/%Y")
+    now = datetime.now(timezone.utc)
+    local_time = now.astimezone().strftime("%H:%M:%S - %d/%m/%Y")
+    current_slp = round(
+        get_sea_level_pressure(data.pressure_bmp, data.temp_aht, data.altitude), 2
+    )
 
-    current_slp = round(get_sea_level_pressure(data.pressure_bmp, data.temp_aht, data.altitude), 2)
+    quality_text, quality_warnings = assess_data_quality(data, current_slp)
+    save_sample(now, current_slp, data.humidity_aht, data.temp_aht)
+    history = load_recent_history(hours=7)
 
-    if last_sample_time is None or (current_time - last_sample_time).total_seconds() >= SAMPLE_INTERVAL_SECONDS:
-        last_sample_time = current_time
-        PRESSURE_HISTORY.append(current_slp)
-        if len(PRESSURE_HISTORY) > MAX_SAMPLES:
-            PRESSURE_HISTORY.pop(0)
+    trend_1h = linear_pressure_change(history, 1)
+    trend_3h = linear_pressure_change(history, 3)
+    trend_6h = linear_pressure_change(history, 6)
+    humidity_trend_1h = humidity_change(history, 1)
 
-    if len(PRESSURE_HISTORY) >= 3:
-        trend = current_slp - PRESSURE_HISTORY[0]
-        forecast_result = calculate_zambretti(current_slp, trend)
-    else:
-        trend = 0.0
-        forecast_result = calculate_zambretti(current_slp, trend) + " (Đang tối ưu xu hướng...)"
+    forecast, confidence, basis = calculate_forecast(
+        current_slp,
+        trend_1h,
+        trend_3h,
+        trend_6h,
+        data.humidity_aht,
+        humidity_trend_1h,
+        quality_warnings,
+    )
 
-    latest_data = {
+    new_data = {
         "temp_aht": data.temp_aht,
         "humidity_aht": data.humidity_aht,
         "temp_bmp": data.temp_bmp,
         "pressure_bmp": data.pressure_bmp,
         "altitude": data.altitude,
         "sea_level_pressure": current_slp,
-        "forecast": forecast_result,
-        "updated_at": time_str
+        "forecast": forecast,
+        "updated_at": local_time,
+        "pressure_trend_1h": trend_1h,
+        "pressure_trend_3h": trend_3h,
+        "pressure_trend_6h": trend_6h,
+        "humidity_trend_1h": humidity_trend_1h,
+        "forecast_confidence": confidence,
+        "forecast_basis": basis,
+        "data_quality": quality_text,
     }
+    with state_lock:
+        latest_data = new_data
 
     telegram_message = (
-        "🔔 *[TRẠM KHÍ TƯỢNG IOT] CẬP NHẬT* 🔔\n\n"
-        f"🌡️ *Nhiệt độ (AHT20):* `{data.temp_aht}` °C\n"
-        f"💧 *Độ ẩm (AHT20):* `{data.humidity_aht}` %\n"
-        f"🎈 *Áp suất khí quyển:* `{data.pressure_bmp}` hPa\n"
-        f"🌊 *Áp suất mực nước biển:* `{current_slp}` hPa\n"
-        f"⛰️ *Độ cao ước tính:* `{data.altitude}` m\n"
-        f"🔮 *DỰ BÁO THỜI TIẾT:* `[ {forecast_result} ]`\n\n"
-        f"🕒 _Cập nhật lúc: {time_str}_"
+        "🔔 [TRẠM KHÍ TƯỢNG IOT] CẬP NHẬT\n\n"
+        f"Nhiệt độ AHT20: {data.temp_aht} °C\n"
+        f"Độ ẩm AHT20: {data.humidity_aht} %\n"
+        f"Áp suất BMP280: {data.pressure_bmp} hPa\n"
+        f"Áp suất mực nước biển: {current_slp} hPa\n"
+        f"Độ cao: {data.altitude} m\n"
+        f"Dự báo xu hướng: {forecast}\n"
+        f"Độ tin cậy dữ liệu: {confidence}/100 (điểm hỗ trợ, không phải xác suất)\n"
+        f"Xu hướng áp suất 1h/3h/6h: {trend_1h}/{trend_3h}/{trend_6h} hPa\n"
+        f"Chất lượng: {quality_text}\n"
+        f"Cơ sở: {basis}\n"
+        f"Cập nhật: {local_time}"
     )
-    send_telegram_notification(telegram_message)
+    maybe_notify(forecast, current_slp, telegram_message)
 
-    return {
-        "status": "success",
-        "current_captured": latest_data
-    }
+    return {"status": "success", "current_captured": new_data}
 
-# =================================================================
-# 4. TRANG QUẢN TRỊ (/admin) -> XEM GIAO DIỆN HTML ĐẸP MẮT
-# =================================================================
+
 @app.get("/admin", response_class=HTMLResponse)
 def read_admin():
-    html_content = f"""
-    <!DOCTYPE html>
-    <html lang="vi">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Hệ Thống Giám Sát Khí Tượng - Admin</title>
-        <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
-    </head>
-    <body class="bg-slate-900 text-slate-100 min-h-screen flex flex-col items-center justify-center p-4">
-        <div class="w-full max-w-2xl bg-slate-800 rounded-2xl shadow-xl border border-slate-700 p-6">
-            <div class="flex items-center justify-between border-b border-slate-700 pb-4 mb-6">
-                <h1 class="text-xl md:text-2xl font-bold text-emerald-400 flex items-center gap-2">
-                    📊 Trạm Giám Sát Môi Trường IoT
-                </h1>
-                <span class="px-3 py-1 text-xs font-semibold text-emerald-400 bg-emerald-500/10 rounded-full animate-pulse">Live</span>
-            </div>
-            
-            <div class="bg-indigo-950/40 border border-indigo-500/30 rounded-xl p-4 mb-6 text-center">
-                <p class="text-xs text-indigo-400 font-bold tracking-wider mb-1">DỰ BÁO THỜI TIẾT ZAMBRETTI</p>
-                <p class="text-xl font-black text-amber-300">🔮 {latest_data['forecast']}</p>
-            </div>
-            
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
-                <div class="bg-slate-900/50 rounded-xl p-4 border border-slate-700/50">
-                    <h2 class="text-sm font-medium text-slate-400 mb-2">CẢM BIẾN AHT20</h2>
-                    <div class="space-y-2">
-                        <div class="flex justify-between items-center"><span class="text-slate-500">Nhiệt độ:</span><span class="font-bold text-lg text-amber-400">{latest_data['temp_aht']} °C</span></div>
-                        <div class="flex justify-between items-center"><span class="text-slate-500">Độ ẩm:</span><span class="font-bold text-lg text-cyan-400">{latest_data['humidity_aht']} %</span></div>
-                    </div>
-                </div>
-
-                <div class="bg-slate-900/50 rounded-xl p-4 border border-slate-700/50">
-                    <h2 class="text-sm font-medium text-slate-400 mb-2">CẢM BIẾN BMP280</h2>
-                    <div class="space-y-2">
-                        <div class="flex justify-between items-center"><span class="text-slate-500">Áp suất thực:</span><span class="font-bold text-slate-300">{latest_data['pressure_bmp']} hPa</span></div>
-                        <div class="flex justify-between items-center"><span class="text-slate-500">Áp suất biển (QFF):</span><span class="font-bold text-lg text-indigo-400">{latest_data['sea_level_pressure']} hPa</span></div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="bg-slate-900/80 rounded-xl p-4 border border-slate-700 mb-6 flex justify-between items-center">
-                <div>
-                    <p class="text-sm text-slate-400 font-medium">ĐỘ CAO ƯỚC TÍNH</p>
-                    <p class="text-xs text-slate-500 mt-0.5">Tính dựa trên áp suất thực tế khí quyển</p>
-                </div>
-                <span class="text-3xl font-black text-emerald-400">{latest_data['altitude']} <span class="text-sm font-normal text-slate-400">m</span></span>
-            </div>
-
-            <div class="flex flex-col sm:flex-row justify-between items-center gap-2 text-xs text-slate-500 pt-2 border-t border-slate-700/50">
-                <p>🤖 Device: ESP32-C3 Super Mini Client</p>
-                <p>⏱️ Đồng bộ cuối: <span class="text-slate-400 font-mono">{latest_data['updated_at']}</span></p>
-            </div>
-        </div>
-        <script>
-            setTimeout(() => {{ window.location.reload(); }}, 15000);
-        </script>
-    </body>
-    </html>
-    """
+    d = latest_data
+    html_content = f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Trạm Giám Sát Khí Tượng IoT</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen p-4">
+<main class="max-w-3xl mx-auto bg-slate-900 border border-slate-700 rounded-2xl p-6">
+<header class="flex justify-between items-center border-b border-slate-700 pb-4 mb-5">
+<h1 class="text-xl font-bold text-emerald-400">📊 Trạm Giám Sát Môi Trường IoT</h1>
+<span class="text-xs text-emerald-400">LIVE</span>
+</header>
+<section class="bg-indigo-950/60 border border-indigo-700 rounded-xl p-4 mb-5">
+<p class="text-xs text-indigo-300 font-bold mb-2">DỰ BÁO XU HƯỚNG</p>
+<p class="text-xl font-bold text-amber-300">{d['forecast']}</p>
+<p class="text-sm text-slate-300 mt-2">Điểm hỗ trợ: {d['forecast_confidence']}/100 · {d['forecast_basis']}</p>
+</section>
+<section class="grid sm:grid-cols-2 gap-3">
+<div class="bg-slate-800 rounded-xl p-4">
+<h2 class="text-sm text-slate-400 mb-2">AHT20</h2>
+<p>Nhiệt độ: <b>{d['temp_aht']} °C</b></p>
+<p>Độ ẩm: <b>{d['humidity_aht']} %</b></p>
+<p>Độ ẩm thay đổi 1h: <b>{d['humidity_trend_1h']}</b></p>
+</div>
+<div class="bg-slate-800 rounded-xl p-4">
+<h2 class="text-sm text-slate-400 mb-2">BMP280</h2>
+<p>Áp suất trạm: <b>{d['pressure_bmp']} hPa</b></p>
+<p>Áp suất mực biển: <b>{d['sea_level_pressure']} hPa</b></p>
+<p>Độ cao: <b>{d['altitude']} m</b></p>
+</div>
+</section>
+<section class="bg-slate-800 rounded-xl p-4 mt-3">
+<h2 class="text-sm text-slate-400 mb-2">XU HƯỚNG ÁP SUẤT (hPa / cửa sổ)</h2>
+<div class="grid grid-cols-3 gap-2 text-center">
+<div><p class="text-xs text-slate-400">1 giờ</p><b>{d['pressure_trend_1h']}</b></div>
+<div><p class="text-xs text-slate-400">3 giờ</p><b>{d['pressure_trend_3h']}</b></div>
+<div><p class="text-xs text-slate-400">6 giờ</p><b>{d['pressure_trend_6h']}</b></div>
+</div>
+<p class="text-xs text-slate-400 mt-3">Chất lượng dữ liệu: {d['data_quality']}</p>
+</section>
+<footer class="text-xs text-slate-500 border-t border-slate-700 mt-5 pt-3">
+<div>Thiết bị: ESP32-C3 Super Mini · Cập nhật: {d['updated_at']}</div>
+<div class="mt-1">Dự báo chỉ mang tính xu hướng tham khảo, không thay thế cảnh báo khí tượng chính thức.</div>
+</footer>
+</main>
+<script>setTimeout(() => window.location.reload(), 15000);</script>
+</body>
+</html>"""
     return HTMLResponse(content=html_content)
+
 
 if __name__ == "__main__":
     import uvicorn
