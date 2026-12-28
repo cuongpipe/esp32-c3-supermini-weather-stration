@@ -25,6 +25,7 @@ load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "weather_history.sqlite3")
+STATION_ALTITUDE_M = float(os.getenv("STATION_ALTITUDE_M", "0.0"))
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -54,7 +55,7 @@ latest_data = {
     "humidity_aht": 0.0,
     "temp_bmp": 0.0,
     "pressure_bmp": 0.0,
-    "altitude": 0.0,
+    "altitude": STATION_ALTITUDE_M,
     "sea_level_pressure": 0.0,
     "forecast": "Đang thu thập dữ liệu chu kỳ đầu...",
     "updated_at": "Chưa có dữ liệu",
@@ -83,7 +84,6 @@ class WeatherData(BaseModel):
     temp_bmp: float = Field(ge=-50, le=85)
     pressure_bmp: float = Field(gt=300, lt=1200)
     altitude: float = Field(default=0.0, ge=-500, le=9000)
-
 
 
 class ChatRequest(BaseModel):
@@ -682,11 +682,14 @@ def receive_weather_data(data: WeatherData):
 
     now = datetime.now(timezone.utc)
     local_time = now.astimezone().strftime("%H:%M:%S - %d/%m/%Y")
+    effective_altitude = data.altitude if data.altitude != 0 else STATION_ALTITUDE_M
     current_slp = round(
-        get_sea_level_pressure(data.pressure_bmp, data.temp_aht, data.altitude), 2
+        get_sea_level_pressure(data.pressure_bmp, data.temp_aht, effective_altitude), 2
     )
 
-    quality_text, quality_warnings = assess_data_quality(data, current_slp)
+    quality_text, quality_warnings = assess_data_quality(
+        data.model_copy(update={"altitude": effective_altitude}), current_slp
+    )
     save_sample(now, current_slp, data.humidity_aht, data.temp_aht)
     history = load_recent_history(hours=7)
 
@@ -710,7 +713,7 @@ def receive_weather_data(data: WeatherData):
         "humidity_aht": data.humidity_aht,
         "temp_bmp": data.temp_bmp,
         "pressure_bmp": data.pressure_bmp,
-        "altitude": data.altitude,
+        "altitude": effective_altitude,
         "sea_level_pressure": current_slp,
         "forecast": forecast,
         "updated_at": local_time,
@@ -733,7 +736,7 @@ def receive_weather_data(data: WeatherData):
         f"Độ ẩm AHT20: {data.humidity_aht} %\n"
         f"Áp suất BMP280: {data.pressure_bmp} hPa\n"
         f"Áp suất mực nước biển: {current_slp} hPa\n"
-        f"Độ cao: {data.altitude} m\n"
+        f"Độ cao: {effective_altitude} m\n"
         f"Dự báo xu hướng: {forecast}\n"
         f"Độ tin cậy dữ liệu: {confidence}/100 (điểm hỗ trợ, không phải xác suất)\n"
         f"Xu hướng áp suất 1h/3h/6h: {trend_1h}/{trend_3h}/{trend_6h} hPa\n"
